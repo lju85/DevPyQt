@@ -1,0 +1,230 @@
+# pip install pyqt5
+# pip install --upgrade pyqt5
+
+import sys
+import json
+import os
+from datetime import datetime
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
+from PyQt5.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
+    QLineEdit, QTextEdit, QComboBox, QPushButton,
+    QListWidget, QListWidgetItem, QCheckBox, QLabel, QMessageBox
+)
+
+TASKS_FILE = "tasks.json"
+
+
+class Task:
+    def __init__(self, title, description, priority, completed=False):
+        self.title = title
+        self.description = description
+        self.priority = priority  # int: 1 (низкий) – 3 (высокий)
+        self.completed = completed
+
+    def to_dict(self):
+        return {
+            "title": self.title,
+            "description": self.description,
+            "priority": self.priority,
+            "completed": self.completed
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(
+            title=data["title"],
+            description=data["description"],
+            priority=data["priority"],
+            completed=data["completed"]
+        )
+
+
+class SaveWorker(QThread):
+    autosave_finished = pyqtSignal(bool, str)
+
+    def __init__(self, tasks, filename):
+        super().__init__()
+        self.tasks = tasks
+        self.filename = filename
+
+    def run(self):
+        try:
+            data = [task.to_dict() for task in self.tasks]
+            with open(self.filename, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            self.autosave_finished.emit(True, "Сохранено успешно")
+        except Exception as e:
+            self.autosave_finished.emit(False, f"Ошибка сохранения: {str(e)}")
+
+
+class TaskManager(QWidget):
+    tasks_changed = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.tasks = []
+        self.init_ui()
+        self.load_tasks()
+        self.setup_autosave()
+        self.tasks_changed.connect(self.start_autosave)
+
+    def init_ui(self):
+        self.setWindowTitle("Менеджер задач (ToDo) с автосохранением")
+        self.resize(700, 500)
+
+        # === Поля ввода ===
+        self.title_edit = QLineEdit()
+        self.title_edit.setPlaceholderText("Заголовок задачи")
+
+        self.desc_edit = QTextEdit()
+        self.desc_edit.setPlaceholderText("Описание задачи")
+
+        self.priority_combo = QComboBox()
+        self.priority_combo.addItems(["Низкий", "Средний", "Высокий"])
+
+        # === Кнопки ===
+        btn_add = QPushButton("Добавить")
+        btn_add.clicked.connect(self.add_task)
+
+        btn_delete = QPushButton("Удалить")
+        btn_delete.clicked.connect(self.delete_task)
+
+        btn_save = QPushButton("Сохранить")
+        btn_save.clicked.connect(self.manual_save)
+
+        # === Фильтр ===
+        self.show_only_active = QCheckBox("Показывать только невыполненные")
+
+        filter_layout = QHBoxLayout()
+        filter_layout.addWidget(QLabel("Фильтр:"))
+        filter_layout.addWidget(self.show_only_active)
+        filter_layout.addStretch()
+
+        self.show_only_active.toggled.connect(self.refresh_list)
+
+        # === Список задач ===
+        self.task_list = QListWidget()
+        self.task_list.itemDoubleClicked.connect(self.toggle_task_complete)
+
+        # === Компоновка ===
+        left_layout = QVBoxLayout()
+        left_layout.addWidget(QLabel("Заголовок:"))
+        left_layout.addWidget(self.title_edit)
+        left_layout.addWidget(QLabel("Описание:"))
+        left_layout.addWidget(self.desc_edit)
+        left_layout.addWidget(QLabel("Приоритет:"))
+        left_layout.addWidget(self.priority_combo)
+        left_layout.addWidget(btn_add)
+        left_layout.addWidget(btn_delete)
+        left_layout.addWidget(btn_save)
+        left_layout.addStretch()
+
+        right_layout = QVBoxLayout()
+        right_layout.addLayout(filter_layout)
+        right_layout.addWidget(self.task_list)
+
+        main_layout = QHBoxLayout()
+        main_layout.addLayout(left_layout, 1)
+        main_layout.addLayout(right_layout, 2)
+
+        self.setLayout(main_layout)
+
+    def add_task(self):
+        title = self.title_edit.text().strip()
+        desc = self.desc_edit.toPlainText().strip()
+        priority = self.priority_combo.currentIndex() + 1  # 1 - низкий , 2, 3 - высокий
+
+        if not title:
+            QMessageBox.warning(self, "Ошибка", "Заголовок не может быть пустым.")
+            return
+
+        task = Task(title, desc, priority, completed=False)
+        self.tasks.append(task)
+        self.title_edit.clear()
+        self.desc_edit.clear()
+        self.priority_combo.setCurrentIndex(1)  # Средний по умолчанию
+        self.refresh_list()
+        self.tasks_changed.emit()
+
+    def delete_task(self):
+        current = self.task_list.currentItem()
+        if not current:
+            QMessageBox.warning(self, "Ошибка", "Выберите задачу для удаления.")
+            return
+
+        idx = self.task_list.row(current)
+        # Сопоставим индекс в отфильтрованном списке с реальным индексом в self.tasks
+        visible_tasks = self.get_visible_tasks()
+        real_idx = visible_tasks[idx][1]
+        self.tasks.pop(real_idx)
+        self.refresh_list()
+        self.tasks_changed.emit()
+
+    def toggle_task_complete(self, item):
+        # Найти реальный индекс задачи
+        row = self.task_list.row(item)
+        visible_tasks = self.get_visible_tasks()
+        real_idx = visible_tasks[row][1]
+        self.tasks[real_idx].completed = not self.tasks[real_idx].completed
+        self.refresh_list()
+        self.tasks_changed.emit()
+
+    def get_visible_tasks(self):
+        """Возвращает список кортежей (item_text, real_index) для отображаемых задач."""
+        visible = []
+        for i, task in enumerate(self.tasks):
+            if self.show_only_active.isChecked() and task.completed:
+                continue
+            priority_str = ["", "Низкий", "Средний", "Высокий"][task.priority]
+            status = "✓" if task.completed else "○"
+            text = f"[{status}] {task.title} (приоритет: {priority_str})"
+            visible.append((text, i))
+        return visible
+
+    def refresh_list(self):
+        self.task_list.clear()
+        for text, _ in self.get_visible_tasks():
+            item = QListWidgetItem(text)
+            # Визуальное выделение выполненных задач
+            if "✓" in text:
+                item.setForeground(Qt.gray)
+                item.setFlags(item.flags() & ~Qt.ItemIsSelectable)  # опционально
+            self.task_list.addItem(item)
+
+    def load_tasks(self):
+        if not os.path.exists(TASKS_FILE):
+            return
+        try:
+            with open(TASKS_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.tasks = [Task.from_dict(item) for item in data]
+            self.refresh_list()
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось загрузить задачи:\n{str(e)}")
+
+    def manual_save(self):
+        self.start_autosave()
+        QMessageBox.information(self, "Сохранение", "Данные сохранены вручную.")
+
+    def setup_autosave(self):
+        # Автосохранение каждые 10 секунд
+        self.autosave_timer = QTimer()
+        self.autosave_timer.timeout.connect(self.start_autosave)
+        self.autosave_timer.start(10000)
+
+    def start_autosave(self):
+        self.save_worker = SaveWorker(self.tasks, TASKS_FILE)
+        self.save_worker.autosave_finished.connect(self.on_autosave_finished)
+        self.save_worker.start()
+
+    def on_autosave_finished(self, success, message):
+        if not success:
+            QMessageBox.warning(self, "Ошибка автосохранения", message)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = TaskManager()
+    window.show()
+    sys.exit(app.exec_())
