@@ -17,7 +17,7 @@ class CsvViewer(QWidget):
         self.init_ui()
 
     def init_ui(self):
-        self.setWindowTitle("Импорт и просмотр CSV-файла") #PySide6
+        self.setWindowTitle("Импорт и просмотр CSV-файла")
         self.resize(900, 600)
 
         # === Выбор файла ===
